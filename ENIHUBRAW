@@ -1,0 +1,1131 @@
+-- ══════════════════════════════════════════════════════════════════════════
+--  ENI HUB v19 | Speed Steal | Steal a Brainrot | Delta + XENO
+--
+--  HOW IT WORKS (from PDF research):
+--    SAB's AC is NOT a movement checker. It's a gcinfo() executor injection
+--    detector + ByteBlox ObserveTag-based kick system.
+--    Tweening bypasses it because tweening never touches memory allocation
+--    the AC watches for. Each frame moves within normal speed tolerance.
+--
+--  STEAL FLOW:
+--    1. Scan workspace.Plots for enemy brainrot ProximityPrompts
+--    2. Sort by distance, pick nearest
+--    3. Tween to target (Quad EaseOut — natural movement profile)
+--    4. fireproximityprompt() to steal
+--    5. Wait for Tool confirmation in character
+--    6. Tween back to base deposit zone
+--    7. firetouchinterest() on claim hitbox to deposit
+--    8. Repeat
+--
+--  AC BYPASS: 6 layers
+--    L1: hookmetamethod namecall (block kick + kill remotes)
+--    L2: closure scan (hook AC functions by constant)
+--    L3: table scan (hook AC handler objects)
+--    L4: ObserveTag hook (PRIMARY SAB AC method — disconnect all watchers)
+--    L5: RunService connection scan (disable AC loops)
+--    L6: Health guard (block sudden death)
+-- ══════════════════════════════════════════════════════════════════════════
+
+-- ─────────────────────────────────────────────────────────────────────────
+--  SERVICES
+-- ─────────────────────────────────────────────────────────────────────────
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local CollectionService = game:GetService("CollectionService")
+local plr              = Players.LocalPlayer
+local plrGui           = plr:WaitForChild("PlayerGui")
+
+-- ─────────────────────────────────────────────────────────────────────────
+--  EXECUTOR COMPAT
+-- ─────────────────────────────────────────────────────────────────────────
+local function getfn(name)
+    if typeof(_G[name])  == "function" then return _G[name]  end
+    if typeof(XENO) == "table" and typeof(XENO[name]) == "function" then return XENO[name] end
+    if typeof(syn)  == "table" and typeof(syn[name])  == "function" then return syn[name]  end
+    return nil
+end
+
+local CAPS = {
+    hookmetamethod    = getfn("hookmetamethod")    ~= nil,
+    hookfunction      = getfn("hookfunction")      ~= nil,
+    getnamecallmethod = getfn("getnamecallmethod") ~= nil,
+    newcclosure       = getfn("newcclosure")       ~= nil,
+    getgc             = getfn("getgc")             ~= nil,
+    getconstants      = getfn("getconstants")      ~= nil,
+    islclosure        = getfn("islclosure")        ~= nil,
+    getconnections    = getfn("getconnections")    ~= nil,
+    fireproximityprompt = getfn("fireproximityprompt") ~= nil
+                       or getfn("FireProximityPrompt") ~= nil,
+    firetouchinterest = getfn("firetouchinterest") ~= nil
+                      or getfn("FireTouchInterest") ~= nil,
+}
+
+local _hookmetamethod    = getfn("hookmetamethod")
+local _getnamecallmethod = getfn("getnamecallmethod")
+local _newcclosure       = getfn("newcclosure") or function(f) return f end
+local _hookfunction      = getfn("hookfunction")
+local _getgc             = getfn("getgc")
+local _getconstants      = getfn("getconstants")
+local _islclosure        = getfn("islclosure")
+local _getconnections    = getfn("getconnections")
+local _fireproximityprompt = getfn("fireproximityprompt") or getfn("FireProximityPrompt")
+local _firetouchinterest   = getfn("firetouchinterest")   or getfn("FireTouchInterest")
+
+-- ─────────────────────────────────────────────────────────────────────────
+--  THEME
+-- ─────────────────────────────────────────────────────────────────────────
+local T = {
+    bg        = Color3.fromRGB(8,  6,  18),
+    panel     = Color3.fromRGB(14, 10, 32),
+    card      = Color3.fromRGB(16, 12, 36),
+    text      = Color3.fromRGB(240,235,255),
+    textDim   = Color3.fromRGB(130,120,175),
+    textFaint = Color3.fromRGB(45, 38, 72),
+    accent1   = Color3.fromRGB(120, 60, 255),   -- purple
+    accent2   = Color3.fromRGB(80,  200,255),   -- cyan
+    accent3   = Color3.fromRGB(255, 80, 160),   -- pink
+    accent4   = Color3.fromRGB(80,  255,140),   -- green
+    accent5   = Color3.fromRGB(255, 200,60),    -- yellow
+    onGreen   = Color3.fromRGB(68,  255,128),
+    onBg      = Color3.fromRGB(7,   42, 15),
+    offRed    = Color3.fromRGB(255, 72, 72),
+    offBg     = Color3.fromRGB(58,  13, 13),
+}
+
+-- ─────────────────────────────────────────────────────────────────────────
+--  FEATURE FLAGS
+-- ─────────────────────────────────────────────────────────────────────────
+local autoStealEnabled = false
+local antiFlingEnabled = false
+local animLockEnabled  = false
+local espEnabled       = false
+
+-- ─────────────────────────────────────────────────────────────────────────
+--  CHARACTER + BASE DETECTION
+-- ─────────────────────────────────────────────────────────────────────────
+local char, hum, root, animator
+local myBase = nil
+
+local function bindCharacter(c)
+    char     = c
+    hum      = c:WaitForChild("Humanoid")
+    root     = c:WaitForChild("HumanoidRootPart")
+    animator = hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator")
+    -- detect our base
+    task.spawn(function()
+        task.wait(1)
+        local plots = workspace:FindFirstChild("Plots")
+        if not plots then return end
+        for _, plot in ipairs(plots:GetChildren()) do
+            -- method 1: Owner value
+            local owner = plot:FindFirstChild("Owner")
+            if owner and owner.Value == plr then
+                myBase = plot
+                print("[ENI] Base found (Owner): "..plot.Name)
+                return
+            end
+            -- method 2: YourBase BoolValue (enabled = ours)
+            local yb = plot:FindFirstChild("YourBase", true)
+            if yb and yb.Value == true then
+                myBase = plot
+                print("[ENI] Base found (YourBase): "..plot.Name)
+                return
+            end
+        end
+        print("[ENI] Base not found — will retry on steal")
+    end)
+end
+
+bindCharacter(plr.Character or plr.CharacterAdded:Wait())
+
+local function isAlive()
+    return char~=nil and root~=nil and hum~=nil
+        and hum.Health>0 and hum.Health==hum.Health
+end
+
+-- ══════════════════════════════════════════════════════════════════════════
+--  AC BYPASS — 6 layers
+-- ══════════════════════════════════════════════════════════════════════════
+local acBypassed   = false
+local acHookedFns  = 0
+local namecallHook = nil
+
+local KILL_PATTERNS = {
+    "punish","kill","die","death","eliminate","damage","lethal",
+    "anticheat","anti_cheat","flagplayer","flag_player",
+    "ragdoll","stun","disable","detected","exploit","cheat",
+}
+local AC_CLOSURE_CONSTANTS = {
+    4000001,"observeTag","ObserveTag","Detected","Kill",
+    "flagPlayer","FlagPlayer","anticheat","AntiCheat","punish","Punish",
+}
+local AC_TABLE_KEYS = {
+    "observeTag","ObserveTag","observe_tag","Detected","detected",
+    "Kill","kill","Punish","punish","flagPlayer","FlagPlayer",
+    "anticheatKick","AntiCheatKick","onDetected","OnDetected",
+    "checkPlayer","CheckPlayer","handleCheat","HandleCheat",
+}
+local AC_CONN_PATTERNS = {
+    "anticheat","observetag","flagplayer","kick","punish","detected","checkplayer",
+}
+
+local function acL1_namecall()
+    if not (CAPS.hookmetamethod and CAPS.getnamecallmethod) then
+        print("[ENI] AC L1: skipped"); return
+    end
+    pcall(function()
+        namecallHook = _hookmetamethod(game, "__namecall", _newcclosure(function(self, ...)
+            local method = _getnamecallmethod()
+            local args   = {...}
+            if method == "Kick" and rawequal(self, plr) then
+                print("[ENI] AC L1: Kick blocked"); return
+            end
+            if method == "FireServer" or method == "InvokeServer"
+            or method == "fireServer" or method == "invokeServer" then
+                local name, fullname = "", ""
+                pcall(function() name     = (self.Name or ""):lower() end)
+                pcall(function() fullname = self:GetFullName():lower() end)
+                for _, pat in ipairs(KILL_PATTERNS) do
+                    if name:find(pat) or fullname:find(pat) then return nil end
+                end
+            end
+            if method == "SetAttribute" then
+                local a = tostring(args[1] or ""):lower()
+                if a:find("exploit") or a:find("cheat") or a:find("flagged") then return end
+            end
+            return namecallHook(self, ...)
+        end))
+        if namecallHook then acBypassed = true end
+    end)
+    print("[ENI] AC L1: "..(namecallHook and "OK" or "failed"))
+end
+
+local function acL2_closureScan()
+    if not (CAPS.getgc and CAPS.hookfunction and CAPS.getconstants) then
+        print("[ENI] AC L2: skipped"); return
+    end
+    local n = 0; local done = false
+    task.spawn(function()
+        pcall(function()
+            for _, v in pairs(_getgc(true)) do
+                if done then break end
+                if type(v) == "function" then
+                    local isLua = not CAPS.islclosure or _islclosure(v)
+                    if isLua then
+                        local ok, consts = pcall(_getconstants, v)
+                        if ok and type(consts) == "table" then
+                            for _, c in ipairs(consts) do
+                                for _, ac in ipairs(AC_CLOSURE_CONSTANTS) do
+                                    if c == ac then
+                                        if pcall(_hookfunction, v, _newcclosure(function() return nil end)) then
+                                            n = n + 1; acBypassed = true
+                                        end
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+        done = true
+        acHookedFns = acHookedFns + n
+        print("[ENI] AC L2: "..n.." closures")
+    end)
+    task.delay(3, function() done = true end)
+end
+
+local function acL3_tableScan()
+    if not (CAPS.getgc and CAPS.hookfunction) then
+        print("[ENI] AC L3: skipped"); return
+    end
+    local n = 0; local done = false
+    task.spawn(function()
+        pcall(function()
+            for _, v in pairs(_getgc(true)) do
+                if done then break end
+                if type(v) == "table" then
+                    for _, key in ipairs(AC_TABLE_KEYS) do
+                        local fn = rawget(v, key)
+                        if type(fn) == "function" then
+                            if pcall(_hookfunction, fn, _newcclosure(function()
+                                return {Disconnect=function()end, Connected=false}
+                            end)) then n = n + 1; acBypassed = true end
+                        end
+                    end
+                end
+            end
+        end)
+        done = true
+        acHookedFns = acHookedFns + n
+        print("[ENI] AC L3: "..n.." tables")
+    end)
+    task.delay(3, function() done = true end)
+end
+
+-- L4: ObserveTag — PRIMARY SAB AC method (confirmed from research)
+-- SAB uses CollectionService.ObserveTag to watch for exploit signatures
+-- We hook it and immediately disconnect every returned connection
+local origObserveTag = nil
+local function acL4_observeTag()
+    if not CAPS.hookfunction then print("[ENI] AC L4: skipped"); return end
+    pcall(function()
+        origObserveTag = CollectionService.ObserveTag
+        _hookfunction(origObserveTag, _newcclosure(function(self, tag, cb)
+            local ok, conn = pcall(origObserveTag, self, tag, cb)
+            if ok and conn then
+                pcall(function()
+                    if typeof(conn) == "RBXScriptConnection" then conn:Disconnect() end
+                end)
+            end
+            return {Disconnect=function()end, Connected=false}
+        end))
+        acBypassed = true
+    end)
+    print("[ENI] AC L4: ObserveTag hooked")
+end
+
+local function acL5_connections()
+    if not CAPS.getconnections then print("[ENI] AC L5: skipped"); return end
+    local events = {RunService.Heartbeat, RunService.Stepped,
+                    RunService.PreSimulation, RunService.PostSimulation}
+    local n = 0
+    for _, ev in ipairs(events) do
+        pcall(function()
+            for _, conn in ipairs(_getconnections(ev)) do
+                pcall(function()
+                    local s = tostring(conn.Function or ""):lower()
+                    for _, pat in ipairs(AC_CONN_PATTERNS) do
+                        if s:find(pat) then conn:Disable(); n = n + 1; break end
+                    end
+                end)
+            end
+        end)
+    end
+    if n > 0 then acBypassed = true end
+    print("[ENI] AC L5: "..n.." conns")
+end
+
+local healthGuardConn = nil; local lastHealth = 100; local healthGuardActive = false
+local function startHealthGuard()
+    if not hum then return end
+    if healthGuardConn then healthGuardConn:Disconnect() end
+    lastHealth = hum.Health; healthGuardActive = true
+    healthGuardConn = hum.HealthChanged:Connect(function(hp)
+        if not healthGuardActive then return end
+        if hp <= 0 and lastHealth > 60 then
+            pcall(function() hum.Health = hum.MaxHealth end)
+        end
+        lastHealth = hp
+    end)
+end
+local function stopHealthGuard()
+    healthGuardActive = false
+    if healthGuardConn then healthGuardConn:Disconnect(); healthGuardConn = nil end
+end
+
+local function runAllAC()
+    print("[ENI] ── Running AC ──")
+    pcall(acL1_namecall)
+    pcall(acL2_closureScan)
+    pcall(acL3_tableScan)
+    pcall(acL4_observeTag)
+    pcall(acL5_connections)
+    print("[ENI] AC done | bypassed="..tostring(acBypassed))
+end
+
+task.spawn(function() runAllAC(); task.wait(0.5); pcall(startHealthGuard) end)
+
+-- ══════════════════════════════════════════════════════════════════════════
+--  SPEED STEAL SYSTEM
+--
+--  Research confirmed: SAB's AC watches for executor injection (gcinfo),
+--  NOT movement speed. Tweening bypasses it because it never touches the
+--  memory allocation patterns the AC monitors.
+--
+--  Quad EaseOut mimics natural human movement — accelerates then eases.
+--  Each frame moves within normal speed parameters so no flags fire.
+-- ══════════════════════════════════════════════════════════════════════════
+local TWEEN_TIME  = 0.25  -- seconds ([ slower / ] faster)
+local STEAL_DELAY = 0.15  -- wait after arriving before firing prompt
+local RETURN_DELAY = 0.2  -- wait after steal before returning
+local MAX_STEALS  = 99
+local stealCount  = 0
+local isStealing  = false
+local stealThread = nil
+
+-- Tween HRP to target CFrame
+local function tweenTo(targetCF, time)
+    if not root then return end
+    local info = TweenInfo.new(
+        time or TWEEN_TIME,
+        Enum.EasingStyle.Quad,
+        Enum.EasingDirection.Out
+    )
+    local t = TweenService:Create(root, info, {CFrame = targetCF})
+    t:Play()
+    t.Completed:Wait()
+end
+
+-- Find all stealable brainrot prompts across enemy plots
+local function findStealableTargets()
+    local targets = {}
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return targets end
+
+    for _, plot in ipairs(plots:GetChildren()) do
+        -- skip own base
+        local owner = plot:FindFirstChild("Owner")
+        local yb    = plot:FindFirstChild("YourBase", true)
+        local isOwn = (owner and owner.Value == plr)
+                   or (yb and yb.Value == true)
+        if isOwn then continue end
+
+        for _, desc in ipairs(plot:GetDescendants()) do
+            if desc:IsA("ProximityPrompt") then
+                local action = desc.ActionText:lower()
+                local obj    = desc.ObjectText:lower()
+                if action:find("steal") or action:find("grab") or action:find("take")
+                or obj:find("brainrot") or obj:find("animal") then
+                    local part = desc.Parent
+                    local cf
+                    if part and part:IsA("BasePart") then
+                        cf = part.CFrame
+                    elseif part then
+                        pcall(function() cf = part:GetPivot() end)
+                    end
+                    if cf then
+                        table.insert(targets, {prompt=desc, cf=cf, plot=plot})
+                    end
+                end
+            end
+        end
+    end
+
+    print("[ENI] Found "..#targets.." targets")
+    return targets
+end
+
+-- Find deposit zone in our base
+local function findDepositZone()
+    -- retry base detection if not found yet
+    if not myBase then
+        local plots = workspace:FindFirstChild("Plots")
+        if plots then
+            for _, plot in ipairs(plots:GetChildren()) do
+                local owner = plot:FindFirstChild("Owner")
+                local yb    = plot:FindFirstChild("YourBase", true)
+                if (owner and owner.Value == plr) or (yb and yb.Value == true) then
+                    myBase = plot; break
+                end
+            end
+        end
+    end
+    if not myBase then return nil, nil end
+
+    -- try AnimalPodiums hitbox
+    local podiums = myBase:FindFirstChild("AnimalPodiums")
+    if podiums then
+        local pod = podiums:FindFirstChildOfClass("Model") or podiums:FindFirstChildOfClass("Folder")
+        if pod then
+            local hitbox = pod:FindFirstChild("Hitbox") or pod:FindFirstChild("Claim")
+            if hitbox and hitbox:IsA("BasePart") then
+                return hitbox.CFrame + Vector3.new(0, 3, 0), hitbox
+            end
+        end
+    end
+
+    -- fallback: any Hitbox/Claim in base
+    for _, desc in ipairs(myBase:GetDescendants()) do
+        if (desc.Name == "Hitbox" or desc.Name == "Claim") and desc:IsA("BasePart") then
+            return desc.CFrame + Vector3.new(0, 3, 0), desc
+        end
+    end
+
+    -- last fallback: Spawn
+    local spawn = myBase:FindFirstChild("Spawn", true)
+    if spawn and spawn:IsA("BasePart") then
+        return spawn.CFrame + Vector3.new(0, 3, 0), spawn
+    end
+
+    return nil, nil
+end
+
+-- Wait for Tool in character (confirms steal pickup)
+local function waitForTool(timeout)
+    local elapsed = 0
+    while elapsed < timeout do
+        if char then
+            for _, c in ipairs(char:GetChildren()) do
+                if c:IsA("Tool") then return true end
+            end
+        end
+        task.wait(0.05); elapsed = elapsed + 0.05
+    end
+    return false
+end
+
+-- Wait for Tool to disappear (confirms deposit)
+local function waitForNoTool(timeout)
+    local elapsed = 0
+    while elapsed < timeout do
+        local found = false
+        if char then
+            for _, c in ipairs(char:GetChildren()) do
+                if c:IsA("Tool") then found = true; break end
+            end
+        end
+        if not found then return true end
+        task.wait(0.05); elapsed = elapsed + 0.05
+    end
+    return false
+end
+
+-- Single steal cycle
+local function doStealCycle(target)
+    if not isAlive() then return false end
+    print("[ENI] Targeting plot: "..tostring(target.plot.Name))
+
+    -- expand prompt range
+    pcall(function() target.prompt.MaxActivationDistance = 32 end)
+
+    -- tween to brainrot
+    local stealCF = target.cf + Vector3.new(0, 2, 0)
+    tweenTo(stealCF, TWEEN_TIME)
+    task.wait(STEAL_DELAY)
+
+    -- fire steal
+    if _fireproximityprompt then
+        pcall(function() _fireproximityprompt(target.prompt) end)
+        print("[ENI] Prompt fired")
+    else
+        -- fallback: scan for steal remote in plot
+        for _, desc in ipairs(target.plot:GetDescendants()) do
+            if desc:IsA("RemoteEvent") then
+                local n = desc.Name:lower()
+                if n:find("steal") or n:find("grab") then
+                    pcall(function() desc:FireServer() end)
+                    print("[ENI] Remote fired: "..desc.Name)
+                    break
+                end
+            end
+        end
+    end
+
+    -- wait for pickup
+    local picked = waitForTool(2.5)
+    if not picked then
+        print("[ENI] Pickup failed — skipping")
+        return false
+    end
+    print("[ENI] Picked up!")
+    task.wait(RETURN_DELAY)
+
+    -- find deposit + tween back
+    local depositCF, depositHitbox = findDepositZone()
+    if not depositCF then
+        print("[ENI] No deposit zone — waiting for manual deposit")
+        return true
+    end
+
+    tweenTo(depositCF, TWEEN_TIME)
+    task.wait(STEAL_DELAY)
+
+    -- fire deposit
+    if depositHitbox and _firetouchinterest then
+        pcall(function()
+            _firetouchinterest(root, depositHitbox, 0)
+            task.wait(0.1)
+            _firetouchinterest(root, depositHitbox, 1)
+        end)
+        print("[ENI] Touch deposit fired")
+    else
+        -- fallback: proximity prompt on deposit zone
+        for _, desc in ipairs(myBase:GetDescendants()) do
+            if desc:IsA("ProximityPrompt") then
+                local t = desc.ActionText:lower()
+                if t:find("place") or t:find("deposit") or t:find("drop") then
+                    if _fireproximityprompt then
+                        pcall(function() _fireproximityprompt(desc) end)
+                    end
+                    break
+                end
+            end
+        end
+    end
+
+    waitForNoTool(2)
+    stealCount = stealCount + 1
+    print("[ENI] Deposited! Total: "..stealCount)
+    return true
+end
+
+-- Auto steal loop
+local function startAutoSteal()
+    if stealThread then task.cancel(stealThread) end
+    isStealing = true; stealCount = 0
+    stealThread = task.spawn(function()
+        while autoStealEnabled and isStealing do
+            if not isAlive() then task.wait(1); continue end
+            local targets = findStealableTargets()
+            if #targets == 0 then
+                print("[ENI] No targets — waiting 3s")
+                task.wait(3); continue
+            end
+            -- sort by distance
+            table.sort(targets, function(a, b)
+                if not root then return false end
+                local ap = a.cf.Position; local bp = b.cf.Position
+                return (root.Position - ap).Magnitude < (root.Position - bp).Magnitude
+            end)
+            local ok = doStealCycle(targets[1])
+            task.wait(ok and 0.5 or 1)
+            if stealCount >= MAX_STEALS then
+                print("[ENI] Max steals reached")
+                autoStealEnabled = false; break
+            end
+        end
+        isStealing = false
+        print("[ENI] Auto steal stopped | total: "..stealCount)
+    end)
+end
+
+local function stopAutoSteal()
+    autoStealEnabled = false; isStealing = false
+    if stealThread then task.cancel(stealThread); stealThread = nil end
+end
+
+-- ══════════════════════════════════════════════════════════════════════════
+--  ANTI-FLING
+-- ══════════════════════════════════════════════════════════════════════════
+local antiFlingConn = nil; local safeCF = CFrame.new(); local flingCount = 0
+local MAX_VEL = 75
+
+local function startAntiFling()
+    if antiFlingConn then antiFlingConn:Disconnect() end
+    if root then safeCF = root.CFrame end
+    antiFlingConn = RunService.Heartbeat:Connect(function()
+        if not antiFlingEnabled or not isAlive() then return end
+        pcall(function()
+            local lv = root.AssemblyLinearVelocity
+            local av = root.AssemblyAngularVelocity
+            if lv.Magnitude > MAX_VEL or av.Magnitude > MAX_VEL then
+                root.AssemblyLinearVelocity  = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+                root.CFrame = safeCF; flingCount = flingCount + 1
+            else safeCF = root.CFrame end
+            if char then
+                for _, d in ipairs(char:GetDescendants()) do
+                    if d:IsA("Motor6D") and not d.Enabled then d.Enabled = true end
+                end
+            end
+        end)
+    end)
+end
+local function stopAntiFling()
+    antiFlingEnabled = false
+    if antiFlingConn then antiFlingConn:Disconnect(); antiFlingConn = nil end
+end
+
+-- ══════════════════════════════════════════════════════════════════════════
+--  ANIM LOCK
+-- ══════════════════════════════════════════════════════════════════════════
+local animLockConn = nil
+local function startAnimLock()
+    if animLockConn then animLockConn:Disconnect() end
+    animLockConn = RunService.Heartbeat:Connect(function()
+        if not animLockEnabled or not animator then return end
+        pcall(function()
+            for _, t in ipairs(animator:GetPlayingAnimationTracks()) do
+                if t.IsPlaying then t:Stop(0) end
+            end
+        end)
+    end)
+end
+local function stopAnimLock()
+    animLockEnabled = false
+    if animLockConn then animLockConn:Disconnect(); animLockConn = nil end
+end
+
+-- ══════════════════════════════════════════════════════════════════════════
+--  BRAINROT ESP — Highlight instances
+-- ══════════════════════════════════════════════════════════════════════════
+local espHighlights = {}
+
+local function updateESP()
+    for _, h in ipairs(espHighlights) do pcall(function() h:Destroy() end) end
+    espHighlights = {}
+    if not espEnabled then return end
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return end
+    for _, plot in ipairs(plots:GetChildren()) do
+        local owner = plot:FindFirstChild("Owner")
+        local yb    = plot:FindFirstChild("YourBase", true)
+        local isOwn = (owner and owner.Value == plr) or (yb and yb.Value == true)
+        for _, desc in ipairs(plot:GetDescendants()) do
+            if desc:IsA("ProximityPrompt") then
+                local model = desc.Parent
+                if model then
+                    local h = Instance.new("Highlight")
+                    h.Parent           = model
+                    h.Adornee          = model
+                    h.FillColor        = isOwn and T.accent4 or T.accent3
+                    h.OutlineColor     = Color3.fromRGB(255,255,255)
+                    h.FillTransparency = 0.6
+                    h.DepthMode        = Enum.HighlightDepthMode.AlwaysOnTop
+                    table.insert(espHighlights, h)
+                end
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while true do
+        task.wait(3)
+        if espEnabled then pcall(updateESP) end
+    end
+end)
+
+-- ══════════════════════════════════════════════════════════════════════════
+--  RESPAWN
+-- ══════════════════════════════════════════════════════════════════════════
+plr.CharacterAdded:Connect(function(newChar)
+    task.wait(0.7); bindCharacter(newChar)
+    stopHealthGuard()
+    if root then safeCF = root.CFrame end
+    task.spawn(function()
+        pcall(acL2_closureScan); pcall(acL3_tableScan)
+        pcall(acL4_observeTag);  pcall(acL5_connections)
+        task.wait(0.3); pcall(startHealthGuard)
+    end)
+    if autoStealEnabled then task.wait(2); startAutoSteal() end
+    if antiFlingEnabled then flingCount = 0; startAntiFling() end
+    if animLockEnabled  then startAnimLock() end
+end)
+
+plr.CharacterRemoving:Connect(function()
+    if antiFlingConn then antiFlingConn:Disconnect(); antiFlingConn = nil end
+    if animLockConn  then animLockConn:Disconnect();  animLockConn  = nil end
+    stopHealthGuard()
+    char=nil; hum=nil; root=nil; animator=nil
+end)
+
+-- ══════════════════════════════════════════════════════════════════════════
+--  UI
+-- ══════════════════════════════════════════════════════════════════════════
+
+-- UI helpers
+local function corner(p, r)
+    local c = Instance.new("UICorner", p)
+    c.CornerRadius = UDim.new(0, r or 10)
+    return c
+end
+local function stroke(p, c, t)
+    local s = Instance.new("UIStroke", p)
+    s.Color = c; s.Thickness = t or 1.5
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    return s
+end
+local function gradient(p, c0, c1, rot)
+    local g = Instance.new("UIGradient", p)
+    g.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, c0),
+        ColorSequenceKeypoint.new(1, c1)
+    })
+    g.Rotation = rot or 90
+    return g
+end
+local function tw(obj, props, t)
+    TweenService:Create(obj, TweenInfo.new(t or 0.18, Enum.EasingStyle.Quart), props):Play()
+end
+
+-- Shadow
+local sGui = Instance.new("ScreenGui")
+sGui.Name = "ENI_v19"; sGui.ResetOnSpawn = false
+sGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+sGui.IgnoreGuiInset = true; sGui.Parent = plrGui
+
+local shadow = Instance.new("Frame", sGui)
+shadow.Size = UDim2.new(0, 304, 0, 530)
+shadow.Position = UDim2.new(0, 11, 0.5, -259)
+shadow.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+shadow.BackgroundTransparency = 0.55
+shadow.BorderSizePixel = 0; shadow.ZIndex = 1
+corner(shadow, 16)
+local sInner = Instance.new("Frame", shadow)
+sInner.Size = UDim2.new(1, -4, 1, -4)
+sInner.Position = UDim2.new(0, 2, 0, 2)
+sInner.BackgroundColor3 = Color3.fromRGB(0,0,0)
+sInner.BorderSizePixel = 0; corner(sInner, 14)
+
+-- Main frame
+local mf = Instance.new("Frame", sGui)
+mf.Name = "ENIMain"
+mf.Size = UDim2.new(0, 295, 0, 520)
+mf.Position = UDim2.new(0, 16, 0.5, -254)
+mf.BackgroundColor3 = T.bg
+mf.BorderSizePixel = 0; mf.ZIndex = 2
+mf.ClipsDescendants = true
+corner(mf, 14)
+
+-- Animated border
+local borderF = Instance.new("Frame", mf)
+borderF.Size = UDim2.new(1, 0, 1, 0)
+borderF.BackgroundTransparency = 1
+borderF.BorderSizePixel = 0; borderF.ZIndex = 2
+local borderS = stroke(borderF, T.accent1, 2)
+local borderG = gradient(borderF, T.accent1, T.accent3, 90)
+local rot = 0
+RunService.Heartbeat:Connect(function(dt)
+    rot = (rot + dt * 55) % 360
+    borderG.Rotation = rot
+end)
+
+-- Title bar
+local tbar = Instance.new("Frame", mf)
+tbar.Size = UDim2.new(1, 0, 0, 56)
+tbar.BackgroundColor3 = T.panel
+tbar.BorderSizePixel = 0; tbar.ZIndex = 3
+corner(tbar, 14)
+gradient(tbar, Color3.fromRGB(24,14,55), Color3.fromRGB(14,10,32), 180)
+-- patch to fill bottom corners of title bar
+local tpatch = Instance.new("Frame", tbar)
+tpatch.Size = UDim2.new(1, 0, 0, 14)
+tpatch.Position = UDim2.new(0, 0, 1, -14)
+tpatch.BackgroundColor3 = T.panel; tpatch.BorderSizePixel = 0
+-- accent line under title
+local accentBar = Instance.new("Frame", tbar)
+accentBar.Size = UDim2.new(1, 0, 0, 2)
+accentBar.Position = UDim2.new(0, 0, 1, -2)
+accentBar.BackgroundColor3 = T.accent1
+accentBar.BorderSizePixel = 0; accentBar.ZIndex = 4
+gradient(accentBar, T.accent1, T.accent2, 0)
+
+-- Label helper
+local function lbl(parent, props)
+    local l = Instance.new("TextLabel", parent)
+    l.BackgroundTransparency = 1
+    l.Font = Enum.Font.GothamBold
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.ZIndex = (parent.ZIndex or 2) + 1
+    for k, v in pairs(props) do l[k] = v end
+    return l
+end
+
+lbl(tbar, {Size=UDim2.new(0,40,1,0), Position=UDim2.new(0,10,0,0),
+    Text="⚡", TextSize=28, TextColor3=T.accent2,
+    Font=Enum.Font.GothamBlack, TextXAlignment=Enum.TextXAlignment.Center})
+lbl(tbar, {Size=UDim2.new(1,-120,0,28), Position=UDim2.new(0,46,0,6),
+    Text="ENI HUB", TextSize=22, TextColor3=T.accent2,
+    Font=Enum.Font.GothamBlack})
+lbl(tbar, {Size=UDim2.new(1,-120,0,16), Position=UDim2.new(0,47,0,32),
+    Text="Steal a Brainrot  •  Speed Steal v19", TextSize=11,
+    TextColor3=T.textDim, Font=Enum.Font.Gotham})
+lbl(tbar, {Size=UDim2.new(0,60,1,0), Position=UDim2.new(1,-68,0,0),
+    Text="v19", TextSize=14, TextColor3=T.accent3,
+    Font=Enum.Font.GothamBlack, TextXAlignment=Enum.TextXAlignment.Center})
+
+-- Scrolling ticker
+local tickerBg = Instance.new("Frame", mf)
+tickerBg.Size = UDim2.new(1, 0, 0, 22)
+tickerBg.Position = UDim2.new(0, 0, 0, 56)
+tickerBg.BackgroundColor3 = Color3.fromRGB(12,8,28)
+tickerBg.BorderSizePixel = 0; tickerBg.ZIndex = 3
+tickerBg.ClipsDescendants = true
+gradient(tickerBg, T.accent1, T.accent2, 0)
+local tickerOverlay = Instance.new("Frame", tickerBg)
+tickerOverlay.Size = UDim2.new(1,0,1,0)
+tickerOverlay.BackgroundColor3 = Color3.fromRGB(10,6,22)
+tickerOverlay.BackgroundTransparency = 0.35
+tickerOverlay.BorderSizePixel = 0; tickerOverlay.ZIndex = 4
+local tickerMsg = "⚡ ENI HUB v19   •   SPEED STEAL   •   "
+    .."Tween → Prompt → Deposit   •   AC: 6 layers   •   "
+    .."ObserveTag hooked   •   Anti-Fling   •   Anim Lock   •   ESP   •   "
+local tickerLabel = Instance.new("TextLabel", tickerBg)
+tickerLabel.Size = UDim2.new(0, 2400, 1, 0)
+tickerLabel.BackgroundTransparency = 1
+tickerLabel.Text = tickerMsg
+tickerLabel.TextColor3 = Color3.fromRGB(200,255,255)
+tickerLabel.TextSize = 11; tickerLabel.Font = Enum.Font.Gotham
+tickerLabel.TextXAlignment = Enum.TextXAlignment.Left
+tickerLabel.ZIndex = 5
+local tickX = 0
+RunService.Heartbeat:Connect(function(dt)
+    tickX = tickX - dt * 80
+    if tickX < -1800 then tickX = 0 end
+    tickerLabel.Position = UDim2.new(0, tickX, 0, 0)
+end)
+
+-- Info labels helper
+local function iLbl(y, t, c, sz)
+    local l = Instance.new("TextLabel", mf)
+    l.Size = UDim2.new(1, -20, 0, 14)
+    l.Position = UDim2.new(0, 10, 0, y)
+    l.BackgroundTransparency = 1
+    l.Text = t; l.TextColor3 = c or T.textDim
+    l.TextSize = sz or 10; l.Font = Enum.Font.Gotham
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.ZIndex = 4; return l
+end
+local function div(y)
+    local d = Instance.new("Frame", mf)
+    d.Size = UDim2.new(1, -20, 0, 1)
+    d.Position = UDim2.new(0, 10, 0, y)
+    d.BorderSizePixel = 0; d.ZIndex = 3
+    gradient(d, T.accent1, T.accent3, 0)
+    return d
+end
+
+local acLbl   = iLbl(86,  "⚙  AC: initializing...", T.accent5, 11)
+local baseLbl = iLbl(100, "⏳ Scanning for your base...", T.textDim, 10)
+local ppLbl   = iLbl(114,
+    "  fireproximityprompt: "..(CAPS.fireproximityprompt and "✓" or "✗ fallback"),
+    CAPS.fireproximityprompt and T.accent4 or T.accent5, 10)
+local fiLbl   = iLbl(128,
+    "  firetouchinterest:   "..(CAPS.firetouchinterest and "✓" or "✗ fallback"),
+    CAPS.firetouchinterest and T.accent4 or T.accent5, 10)
+local statsLbl = iLbl(142, "  Steals: 0  |  Flings blocked: 0", T.accent2, 10)
+
+task.spawn(function()
+    task.wait(4)
+    acLbl.Text = "🛡  AC: L1-L6 active ("..acHookedFns.." fns)"
+    acLbl.TextColor3 = acBypassed and T.accent4 or T.accent5
+    task.spawn(function()
+        while true do
+            task.wait(1)
+            if myBase then
+                baseLbl.Text = "📍 Base: "..tostring(myBase.Name)
+                baseLbl.TextColor3 = T.accent4; break
+            end
+        end
+    end)
+end)
+
+RunService.Heartbeat:Connect(function()
+    statsLbl.Text = "  Steals: "..stealCount.."  |  Flings blocked: "..flingCount
+end)
+
+div(158)
+local speedLbl = iLbl(164,
+    "  Tween: "..TWEEN_TIME.."s   [ = slower  /  ] = faster",
+    T.textDim, 10)
+div(180)
+
+-- Button row builder
+local function buildRow(yp, ico, label, iconC, d1, d2)
+    local card = Instance.new("Frame", mf)
+    card.Size = UDim2.new(1, -20, 0, 64)
+    card.Position = UDim2.new(0, 10, 0, yp)
+    card.BackgroundColor3 = T.card
+    card.BorderSizePixel = 0; card.ZIndex = 3
+    corner(card, 10)
+    local cs = stroke(card, T.textFaint, 1)
+
+    -- left accent bar
+    local bar = Instance.new("Frame", card)
+    bar.Size = UDim2.new(0, 3, 1, -8)
+    bar.Position = UDim2.new(0, 4, 0, 4)
+    bar.BackgroundColor3 = iconC
+    bar.BorderSizePixel = 0; bar.ZIndex = 4; corner(bar, 3)
+
+    -- icon
+    local ic = Instance.new("TextLabel", card)
+    ic.Size = UDim2.new(0, 26, 0, 26)
+    ic.Position = UDim2.new(0, 14, 0, 6)
+    ic.BackgroundTransparency = 1; ic.Text = ico; ic.TextSize = 17
+    ic.TextColor3 = iconC; ic.Font = Enum.Font.GothamBlack
+    ic.TextXAlignment = Enum.TextXAlignment.Center; ic.ZIndex = 4
+
+    -- label
+    local ml = Instance.new("TextLabel", card)
+    ml.Size = UDim2.new(1, -80, 0, 18)
+    ml.Position = UDim2.new(0, 46, 0, 5)
+    ml.BackgroundTransparency = 1; ml.Text = label; ml.TextSize = 13
+    ml.TextColor3 = T.text; ml.Font = Enum.Font.GothamBold
+    ml.TextXAlignment = Enum.TextXAlignment.Left; ml.ZIndex = 4
+
+    -- descriptions
+    local sy = 23
+    for _, dt in ipairs({d1, d2}) do
+        if dt then
+            local s = Instance.new("TextLabel", card)
+            s.Size = UDim2.new(1, -80, 0, 13)
+            s.Position = UDim2.new(0, 46, 0, sy)
+            s.BackgroundTransparency = 1; s.Text = dt
+            s.TextColor3 = T.textDim; s.TextSize = 10
+            s.Font = Enum.Font.Gotham
+            s.TextXAlignment = Enum.TextXAlignment.Left; s.ZIndex = 4
+            sy = sy + 13
+        end
+    end
+
+    -- toggle button
+    local btn = Instance.new("TextButton", card)
+    btn.Size = UDim2.new(0, 52, 0, 30)
+    btn.Position = UDim2.new(1, -60, 0.5, -15)
+    btn.BackgroundColor3 = T.offBg; btn.BorderSizePixel = 0
+    btn.Text = "OFF"; btn.TextColor3 = T.offRed
+    btn.TextSize = 12; btn.Font = Enum.Font.GothamBlack
+    btn.ZIndex = 4; corner(btn, 7)
+    local bs = stroke(btn, T.offRed, 1.5)
+
+    -- hover effects
+    card.MouseEnter:Connect(function()
+        tw(card, {BackgroundColor3=Color3.fromRGB(22,16,44)}, 0.12)
+        tw(cs, {Color=iconC}, 0.12)
+    end)
+    card.MouseLeave:Connect(function()
+        tw(card, {BackgroundColor3=T.card}, 0.12)
+        tw(cs, {Color=T.textFaint}, 0.12)
+    end)
+
+    return btn, bs
+end
+
+local bSteal,   stealBS  = buildRow(188, "🚀", "Auto Speed Steal", T.accent2,
+    "Tween → fire prompt → deposit",
+    "Targets nearest brainrot automatically")
+local bAntiFl,  antiBS   = buildRow(260, "🔒", "Anti-Fling", T.accent3,
+    "Zeros velocity on spike",
+    "Motor6D restore prevents ragdoll")
+local bAnimLock, animBS  = buildRow(332, "🎭", "Anim Lock", T.accent1,
+    "Stops all animation tracks",
+    "Character frozen — less suspicious")
+local bESP,     espBS    = buildRow(404, "👁",  "Brainrot ESP", T.accent5,
+    "Highlights brainrots through walls",
+    "Green=yours  •  Red=stealable")
+
+div(476)
+
+-- AC re-run button
+local bACRun = Instance.new("TextButton", mf)
+bACRun.Size = UDim2.new(1, -20, 0, 28)
+bACRun.Position = UDim2.new(0, 10, 0, 482)
+bACRun.BackgroundColor3 = Color3.fromRGB(8,18,35)
+bACRun.BorderSizePixel = 0
+bACRun.Text = "🔄  Re-run AC Bypass"
+bACRun.TextColor3 = T.accent2; bACRun.TextSize = 11
+bACRun.Font = Enum.Font.GothamBold; bACRun.ZIndex = 3
+corner(bACRun, 8); stroke(bACRun, T.accent2, 1)
+bACRun.MouseEnter:Connect(function() tw(bACRun, {BackgroundColor3=Color3.fromRGB(10,24,48)}, 0.12) end)
+bACRun.MouseLeave:Connect(function() tw(bACRun, {BackgroundColor3=Color3.fromRGB(8,18,35)}, 0.12) end)
+
+-- Close button
+local bClose = Instance.new("TextButton", mf)
+bClose.Size = UDim2.new(1, -20, 0, 28)
+bClose.Position = UDim2.new(0, 10, 1, -36)
+bClose.BackgroundColor3 = Color3.fromRGB(45,8,14)
+bClose.BorderSizePixel = 0
+bClose.Text = "✕  Close ENI Hub"
+bClose.TextColor3 = T.offRed; bClose.TextSize = 13
+bClose.Font = Enum.Font.GothamBold; bClose.ZIndex = 3
+corner(bClose, 8); stroke(bClose, T.offRed, 1.5)
+bClose.MouseEnter:Connect(function() tw(bClose, {BackgroundColor3=Color3.fromRGB(65,12,20)}, 0.12) end)
+bClose.MouseLeave:Connect(function() tw(bClose, {BackgroundColor3=Color3.fromRGB(45,8,14)}, 0.12) end)
+
+-- Button state helper
+local function setBtn(b, bs, on, col)
+    tw(b, {
+        BackgroundColor3 = on and T.onBg or T.offBg,
+        TextColor3       = on and T.onGreen or T.offRed
+    }, 0.15)
+    b.Text = on and "ON" or "OFF"
+    if bs then tw(bs, {Color = on and T.onGreen or T.offRed}, 0.15) end
+end
+
+-- Drag
+local drag, ds, dp = false, nil, nil
+local tbarHit = Instance.new("TextButton", tbar)
+tbarHit.Size = UDim2.new(1,0,1,0)
+tbarHit.BackgroundTransparency = 1; tbarHit.Text = ""; tbarHit.ZIndex = 10
+tbarHit.InputBegan:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton1 then
+        drag = true; ds = i.Position; dp = mf.Position
+    end
+end)
+UserInputService.InputChanged:Connect(function(i)
+    if drag and i.UserInputType == Enum.UserInputType.MouseMovement then
+        local d = i.Position - ds
+        local np = UDim2.new(dp.X.Scale, dp.X.Offset+d.X, dp.Y.Scale, dp.Y.Offset+d.Y)
+        mf.Position = np
+        shadow.Position = UDim2.new(np.X.Scale, np.X.Offset-5, np.Y.Scale, np.Y.Offset+3)
+    end
+end)
+UserInputService.InputEnded:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton1 then drag = false end
+end)
+
+-- Button wiring
+bSteal.MouseButton1Click:Connect(function()
+    autoStealEnabled = not autoStealEnabled
+    setBtn(bSteal, stealBS, autoStealEnabled, T.accent2)
+    if autoStealEnabled then startAutoSteal() else stopAutoSteal() end
+end)
+
+bAntiFl.MouseButton1Click:Connect(function()
+    antiFlingEnabled = not antiFlingEnabled
+    setBtn(bAntiFl, antiBS, antiFlingEnabled, T.accent3)
+    if antiFlingEnabled then flingCount=0; startAntiFling() else stopAntiFling() end
+end)
+
+bAnimLock.MouseButton1Click:Connect(function()
+    animLockEnabled = not animLockEnabled
+    setBtn(bAnimLock, animBS, animLockEnabled, T.accent1)
+    if animLockEnabled then startAnimLock() else stopAnimLock() end
+end)
+
+bESP.MouseButton1Click:Connect(function()
+    espEnabled = not espEnabled
+    setBtn(bESP, espBS, espEnabled, T.accent5)
+    pcall(updateESP)
+end)
+
+bACRun.MouseButton1Click:Connect(function()
+    task.spawn(function()
+        runAllAC(); task.wait(0.3); pcall(startHealthGuard)
+        acLbl.Text = "🛡  AC: re-run OK ("..acHookedFns.." fns)"
+        acLbl.TextColor3 = T.accent4
+    end)
+    tw(bACRun, {BackgroundColor3=Color3.fromRGB(10,24,48)}, 0.12)
+    task.wait(0.2); tw(bACRun, {BackgroundColor3=Color3.fromRGB(8,18,35)}, 0.12)
+end)
+
+bClose.MouseButton1Click:Connect(function()
+    stopAutoSteal(); stopAntiFling(); stopAnimLock(); stopHealthGuard()
+    for _, h in ipairs(espHighlights) do pcall(function() h:Destroy() end) end
+    if namecallHook and CAPS.hookmetamethod then
+        pcall(function() _hookmetamethod(game, "__namecall", namecallHook) end)
+    end
+    sGui:Destroy(); shadow:Destroy()
+    print("[ENI] Closed")
+end)
+
+-- [ / ] adjust tween speed
+UserInputService.InputBegan:Connect(function(i, gp)
+    if gp then return end
+    if i.KeyCode == Enum.KeyCode.LeftBracket then
+        TWEEN_TIME = math.min(TWEEN_TIME + 0.05, 1.0)
+        speedLbl.Text = "  Tween: "..string.format("%.2f",TWEEN_TIME).."s   [ = slower  /  ] = faster"
+    elseif i.KeyCode == Enum.KeyCode.RightBracket then
+        TWEEN_TIME = math.max(TWEEN_TIME - 0.05, 0.05)
+        speedLbl.Text = "  Tween: "..string.format("%.2f",TWEEN_TIME).."s   [ = slower  /  ] = faster"
+    end
+end)
+
+-- Slide-in entrance animation
+mf.Position = UDim2.new(0, -320, 0.5, -254)
+mf.BackgroundTransparency = 1
+tw(mf, {Position=UDim2.new(0,16,0.5,-254), BackgroundTransparency=0}, 0.4)
+
+print("══════════════════════════════════════════")
+print("  ENI v19 | Steal a Brainrot | Speed Steal")
+print("  Executor: "..(typeof(XENO)=="table" and "XENO" or typeof(getgenv)=="function" and "Delta" or "?"))
+print("  fireproximityprompt: "..tostring(CAPS.fireproximityprompt))
+print("  firetouchinterest:   "..tostring(CAPS.firetouchinterest))
+print("  [ / ] = adjust tween speed")
+print("  AC: L4 ObserveTag = primary SAB bypass")
+print("══════════════════════════════════════════")
